@@ -63,11 +63,12 @@ jobs:
           export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
           export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           src="$PWD"
+          make distclean
           mkdir /tmp/gromox-vpath
           cd /tmp/gromox-vpath
           "$src/qconf" --without-php
           make include/gromox/paths.h
           make -j"$(nproc)" tests/utiltest
           test -f data/timezone.pak
-          test ! -f "$src/data/timezone.pak" || cmp -s data/timezone.pak "$src/data/timezone.pak"
+          test ! -e "$src/data/timezone.pak"
           make check TESTS=tests/utiltest
