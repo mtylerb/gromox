@@ -4,6 +4,7 @@
 #define _GNU_SOURCE 1 /* strcasestr */
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -106,7 +107,11 @@ static void wintz_load_links()
 
 static errno_t wintz_load_tables()
 {
-	static constexpr char pak[] = PKGDATADIR "/timezone.pak";
+	/* Tests set this to the just-built archive. Production uses the installed one. */
+	const char *pak = PKGDATADIR "/timezone.pak";
+	auto env = getenv("GROMOX_TIMEZONE_PAK");
+	if (env != nullptr && env[0] != '\0')
+		pak = env;
 	auto err = tzd_archive.open(pak);
 	if (err == ENOENT) {
 		return 0;

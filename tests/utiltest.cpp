@@ -6,6 +6,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <limits>
@@ -14,6 +15,7 @@
 #include <libHX/endian.h>
 #include <libHX/string.h>
 #include <sys/stat.h>
+#include <gromox/archive.hpp>
 #include <gromox/cookie_parser.hpp>
 #include <gromox/element_data.hpp>
 #include <gromox/ext_buffer.hpp>
@@ -979,6 +981,253 @@ static int t_tzdef()
 	return EXIT_SUCCESS;
 }
 
+/* Wall-clock fields encoded as a UTC time_t, matching tz_to_offset's input. */
+static time_t ca_civil(int year, int month, int day, int hour, int minute)
+{
+	struct tm tm{};
+	tm.tm_year = year - 1900;
+	tm.tm_mon = month - 1;
+	tm.tm_mday = day;
+	tm.tm_hour = hour;
+	tm.tm_min = minute;
+	return timegm(&tm);
+}
+
+static int ca_expect(const char *what, const TZDEF &def, time_t local, int32_t bias)
+{
+	int32_t ofs = 0;
+	if (!tz_to_offset(def, local, ofs) || ofs != bias) {
+		printf("%s: local offset %d at %lld, expected %d\n", what, ofs,
+		       static_cast<long long>(local), bias);
+		return EXIT_FAILURE;
+	}
+	auto utc = local + static_cast<time_t>(bias) * 60;
+	ofs = 0;
+	if (!tz_utc_to_offset(def, utc, ofs) || ofs != bias) {
+		printf("%s: utc offset %d at %lld, expected %d\n", what, ofs,
+		       static_cast<long long>(utc), bias);
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
+static std::string ca_pak_path()
+{
+	auto env = getenv("GROMOX_TIMEZONE_PAK");
+	if (env != nullptr && env[0] != '\0')
+		return env;
+	if (std::filesystem::exists("data/timezone.pak")) {
+		auto path = std::filesystem::absolute("data/timezone.pak").string();
+		setenv("GROMOX_TIMEZONE_PAK", path.c_str(), 0);
+		return path;
+	}
+	return std::string(PKGDATADIR) + "/timezone.pak";
+}
+
+static int ca_same_member(const archive &arc, const char *name, const char *member)
+{
+	auto got = lookup_tz_get_sv(name);
+	auto mem = arc.find(member);
+	if (got == nullptr || mem == nullptr || *got != *mem) {
+		printf("timezone lookup %s is not %s\n", name, member);
+		return EXIT_FAILURE;
+	}
+	auto def = lookup_tz_get_tzdef(name);
+	if (!def.has_value()) {
+		printf("timezone lookup %s did not decode\n", name);
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
+/*
+ * Alberta, British Columbia and Manitoba use Windows' 2026 shape: a standard
+ * transition on the first Thursday of January (2026-01-01 00:00) and a daylight
+ * transition on the second Sunday of March, then a permanent base bias from
+ * 2027. Standard-before-daylight selects the southern comparison, which keeps
+ * standard time only until March and daylight time through November.
+ * Offsets are minutes west of UTC.
+ */
+static int t_ca_provincial_tz()
+{
+	auto path = ca_pak_path();
+	archive arc;
+	auto err = arc.open(path.c_str());
+	if (err != 0) {
+		printf("timezone.pak %s: %s\n", path.c_str(), strerror(err));
+		return EXIT_FAILURE;
+	}
+	static constexpr const char *members[] = {
+		"Alberta.tzd", "British_Columbia.tzd", "Manitoba.tzd",
+	};
+	for (auto member : members) {
+		if (arc.find(member) == nullptr) {
+			printf("timezone.pak %s: missing %s\n", path.c_str(), member);
+			return EXIT_FAILURE;
+		}
+	}
+
+	struct zone {
+		const char *iana, *windows, *member;
+		int32_t winter, daylight;
+	};
+	static constexpr zone zones[] = {
+		{"America/Edmonton", "Alberta Standard Time", "Alberta.tzd", 420, 360},
+		{"America/Vancouver", "British Columbia Standard Time", "British_Columbia.tzd", 480, 420},
+		{"America/Winnipeg", "Manitoba Standard Time", "Manitoba.tzd", 360, 300},
+	};
+	struct when {
+		int year, month, day, hour, minute;
+		bool daylight;
+	};
+	/* Unambiguous instants. The March 02:00 transition second is probed separately. */
+	static constexpr when samples[] = {
+		{2025, 1, 15, 12, 0, false},
+		{2025, 7, 15, 12, 0, true},
+		{2025, 12, 31, 23, 30, false},
+		{2026, 1, 1, 0, 0, false},
+		{2026, 1, 1, 0, 30, false},
+		{2026, 3, 8, 1, 30, false},
+		{2026, 3, 8, 3, 30, true},
+		{2026, 7, 15, 12, 0, true},
+		{2026, 11, 1, 1, 30, true},
+		{2026, 11, 1, 3, 30, true},
+		{2026, 11, 15, 12, 0, true},
+		{2026, 12, 31, 23, 30, true},
+		{2027, 1, 1, 0, 0, true},
+		{2027, 1, 1, 0, 30, true},
+		{2027, 7, 15, 12, 0, true},
+		{2028, 1, 15, 12, 0, true},
+	};
+	for (const auto &z : zones) {
+		if (ca_same_member(arc, z.iana, z.member) != 0 ||
+		    ca_same_member(arc, z.windows, z.member) != 0)
+			return EXIT_FAILURE;
+		auto def = lookup_tz_get_tzdef(z.iana);
+		if (!def.has_value() || def->keyname != z.windows) {
+			printf("%s: key %s\n", z.iana,
+			       def.has_value() ? def->keyname.c_str() : "(missing)");
+			return EXIT_FAILURE;
+		}
+		for (const auto &s : samples) {
+			auto bias = s.daylight ? z.daylight : z.winter;
+			char what[80];
+			snprintf(what, sizeof(what), "%s %04d-%02d-%02d %02d:%02d",
+			         z.iana, s.year, s.month, s.day, s.hour, s.minute);
+			if (ca_expect(what, *def, ca_civil(s.year, s.month, s.day, s.hour, s.minute), bias) != 0)
+				return EXIT_FAILURE;
+		}
+	}
+
+	struct kept {
+		const char *iana, *member, *key;
+		int year, month, day, hour, minute;
+		int32_t bias;
+	};
+	static constexpr kept unchanged[] = {
+		{"America/Los_Angeles", "Pacific.tzd", "Pacific Standard Time", 2026, 11, 15, 12, 0, 480},
+		{"America/Denver", "Mountain.tzd", "Mountain Standard Time", 2026, 11, 15, 12, 0, 420},
+		{"America/Boise", "Mountain.tzd", "Mountain Standard Time", 2026, 11, 15, 12, 0, 420},
+		{"America/Cambridge_Bay", "Mountain.tzd", "Mountain Standard Time", 2026, 11, 15, 12, 0, 420},
+		{"America/Inuvik", "Mountain.tzd", "Mountain Standard Time", 2026, 11, 15, 12, 0, 420},
+		{"America/Chicago", "Central.tzd", "Central Standard Time", 2026, 11, 15, 12, 0, 360},
+		{"America/Rankin_Inlet", "Central.tzd", "Central Standard Time", 2026, 11, 15, 12, 0, 360},
+		{"America/Resolute", "Central.tzd", "Central Standard Time", 2026, 11, 15, 12, 0, 360},
+		{"America/Creston", "US_Mountain.tzd", "US Mountain Standard Time", 2026, 7, 15, 12, 0, 420},
+		{"America/Dawson_Creek", "US_Mountain.tzd", "US Mountain Standard Time", 2026, 7, 15, 12, 0, 420},
+		{"America/Fort_Nelson", "US_Mountain.tzd", "US Mountain Standard Time", 2026, 7, 15, 12, 0, 420},
+		{"America/Regina", "Canada_Central.tzd", "Canada Central Standard Time", 2026, 7, 15, 12, 0, 360},
+		{"America/Swift_Current", "Canada_Central.tzd", "Canada Central Standard Time", 2026, 7, 15, 12, 0, 360},
+		{"America/Whitehorse", "Yukon.tzd", "Yukon Standard Time", 2025, 1, 15, 12, 0, 420},
+		{"America/Dawson", "Yukon.tzd", "Yukon Standard Time", 2025, 7, 15, 12, 0, 420},
+		{"America/Toronto", "Eastern.tzd", "Eastern Standard Time", 2026, 11, 15, 12, 0, 300},
+		{"America/Iqaluit", "Eastern.tzd", "Eastern Standard Time", 2026, 11, 15, 12, 0, 300},
+	};
+	for (const auto &k : unchanged) {
+		if (ca_same_member(arc, k.iana, k.member) != 0)
+			return EXIT_FAILURE;
+		auto def = lookup_tz_get_tzdef(k.iana);
+		if (!def.has_value() || def->keyname != k.key) {
+			printf("%s: key %s\n", k.iana,
+			       def.has_value() ? def->keyname.c_str() : "(missing)");
+			return EXIT_FAILURE;
+		}
+		char what[80];
+		snprintf(what, sizeof(what), "%s unchanged", k.iana);
+		if (ca_expect(what, *def, ca_civil(k.year, k.month, k.day, k.hour, k.minute), k.bias) != 0)
+			return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
+/*
+ * Reproduced engine limits. Not corrected here.
+ *
+ * The 2026 provincial rules take the southern branch because the standard
+ * transition is in January and daylight is in March. tz_to_offset treats the
+ * daylight instant with `>`, while tz_utc_to_offset uses `>=`, so the two
+ * functions disagree at that one second. Northern zones use `>=` in both.
+ *
+ * Year selection in tz_utc_to_offset subtracts the UTC year's base bias before
+ * choosing the local year. A year whose base bias differs from the offset in
+ * effect does not round-trip. The provincial boundaries do not hit this: 2025
+ * ends on standard time, matching the 2026 base bias, and 2026 ends on daylight
+ * time, matching the permanent 2027 bias.
+ */
+static int t_tz_engine_limits()
+{
+	ca_pak_path();
+	auto edmonton = lookup_tz_get_tzdef("America/Edmonton");
+	if (!edmonton.has_value()) {
+		printf("tz engine: America/Edmonton unavailable\n");
+		return EXIT_FAILURE;
+	}
+	auto local = ca_civil(2026, 3, 8, 2, 0);
+	int32_t local_ofs = 0, utc_ofs = 0;
+	auto utc = local + static_cast<time_t>(420) * 60;
+	if (!tz_to_offset(*edmonton, local, local_ofs) ||
+	    !tz_utc_to_offset(*edmonton, utc, utc_ofs)) {
+		printf("tz engine: Alberta transition probe failed\n");
+		return EXIT_FAILURE;
+	}
+	if (local_ofs != 420 || utc_ofs != 360) {
+		printf("tz engine: Alberta transition comparison changed (local %d, utc %d)\n",
+		       local_ofs, utc_ofs);
+		return EXIT_FAILURE;
+	}
+	printf("tz engine: Alberta 2026-03-08 02:00 local offset %d, matching UTC offset %d\n",
+	       local_ofs, utc_ofs);
+
+	TZDEF jumped;
+	auto &y2025 = jumped.rules.emplace_back();
+	y2025.year = 2025;
+	y2025.bias = 420;
+	auto &y2026 = jumped.rules.emplace_back();
+	y2026.year = 2026;
+	y2026.flags = TZRULE_FLAG_EFFECTIVE_TZREG;
+	y2026.bias = 60;
+	local = ca_civil(2025, 12, 31, 19, 0);
+	local_ofs = 0;
+	utc_ofs = 0;
+	if (!tz_to_offset(jumped, local, local_ofs)) {
+		printf("tz engine: year-boundary local probe failed\n");
+		return EXIT_FAILURE;
+	}
+	utc = local + static_cast<time_t>(local_ofs) * 60;
+	if (!tz_utc_to_offset(jumped, utc, utc_ofs)) {
+		printf("tz engine: year-boundary utc probe failed\n");
+		return EXIT_FAILURE;
+	}
+	if (local_ofs != 420 || utc_ofs != 60) {
+		printf("tz engine: year-boundary result changed (local %d, utc %d)\n",
+		       local_ofs, utc_ofs);
+		return EXIT_FAILURE;
+	}
+	printf("tz engine: 2025-12-31 19:00 offset %d, its UTC instant offset %d\n",
+	       local_ofs, utc_ofs);
+	return EXIT_SUCCESS;
+}
+
 static std::vector<time_t> fb_starts(const APPOINTMENT_RECUR_PAT &apr,
     time_t start_whole, time_t start, time_t end)
 {
@@ -1685,7 +1934,7 @@ static int runner()
 		t_id7, t_id8, t_id9, t_seq,
 		t_cmp_binary, t_cmp_guid, t_cmp_svreid, t_cmp_icaltime,
 		t_wildcard, t_utf8_prefix, t_eidcvt, t_cvidx, t_fwd_notif_rcpt, t_bin2cstr, t_log_escape,
-		t_string, t_midstr, t_unfold, t_time, t_tzdef, t_floating_dt, t_essdn, t_fb_recur,
+		t_string, t_midstr, t_unfold, t_time, t_tzdef, t_ca_provincial_tz, t_tz_engine_limits, t_floating_dt, t_essdn, t_fb_recur,
 		t_fb_merged, t_yearly_period, t_yearly_export,
 		t_utf8_fold, t_res_content_words, t_res_content_unicode,
 		t_res_mvprop, t_srchkey_words, t_array_growth, t_rfc822_years, t_stream_skip,
