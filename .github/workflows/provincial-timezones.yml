@@ -1,0 +1,54 @@
+# Build the provincial timezone cases on Debian 13 and run tests/utiltest.
+# This is a review workflow. It is not part of the timezone definition patch.
+name: Provincial timezone tests
+
+on:
+  push:
+    branches: [review/canadian-timezone-tests]
+  workflow_dispatch:
+
+jobs:
+  utiltest:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:13
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Debian 13 build dependencies
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            autoconf automake ca-certificates cmake g++ gcc gettext git \
+            libcurl4-openssl-dev libfmt-dev libgnutls28-dev libgsasl-dev \
+            libicu-dev libjsoncpp-dev libkrb5-dev libldap2-dev libmariadb-dev \
+            libsqlite3-dev libssl-dev libtinyxml2-dev libtool libxml2-dev \
+            libxxhash-dev libzstd-dev make perl pkgconf uuid-dev zlib1g-dev
+      - name: Check out Gromox
+        uses: actions/checkout@v4
+      - name: Build libHX and wmime
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/jengelh/libHX.git /tmp/libHX
+          (cd /tmp/libHX && ./qconf && make -j"$(nproc)" && make install)
+          git clone --depth 1 https://github.com/grommunio/wmime.git /tmp/wmime
+          cmake -S /tmp/wmime -B /tmp/wmime/build \
+            -DVMIME_SENDMAIL_PATH:STRING="/usr/sbin/sendmail" \
+            -DVMIME_BUILD_SAMPLES:BOOL=OFF \
+            -DVMIME_BUILD_STATIC_LIBRARY:BOOL=OFF
+          cmake --build /tmp/wmime/build -j"$(nproc)"
+          cmake --install /tmp/wmime/build
+          echo /usr/local/lib >/etc/ld.so.conf.d/usr-local.conf
+          ldconfig
+      - name: Build and run timezone tests
+        run: |
+          set -euo pipefail
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          ./qconf --without-php
+          make -j"$(nproc)" include/gromox/paths.h
+          make -j"$(nproc)" tests/utiltest data/timezone.pak
+          ./tests/utiltest
