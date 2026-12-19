@@ -6,7 +6,7 @@ AM_CFLAGS   = ${my_CFLAGS}
 AM_CXXFLAGS = ${my_CXXFLAGS}
 AM_LDFLAGS  = ${my_LDFLAGS}
 AM_DISTCHECK_CONFIGURE_FLAGS = --with-dcprefix='$${prefix}'
-AM_TESTS_ENVIRONMENT = export LSAN_OPTIONS=exitcode=0 TEST_PATH=${top_srcdir}/data;
+AM_TESTS_ENVIRONMENT = export LSAN_OPTIONS=exitcode=0 TEST_PATH=${top_srcdir}/data TEST_TZPAK=${abs_top_builddir}/data/timezone.pak;
 
 # lib_LTL must be dependency-ordered, or make install fails
 lib_LTLIBRARIES = libgromox_common.la libgromox_dbop.la libgromox_mapi.la libgxs_mysql_adaptor.la libgromox_exrpc.la libgxs_ruleproc.la libgromox_ndr.la libgromox_abtree.la libgromox_auth.la libgromox_authz.la libgxm_alias_resolve.la libgxm_exmdb_local.la libgromox_wsbase.la libgromox_ews.la libgromox_mh_emsmdb.la libgromox_mh_nsp.la libgromox_oab.la libgromox_oxdisco.la libgromox_emsmdb.la libgromox_nsp.la libgromox_rfr.la libgxs_exmdb_provider.la libgxs_event_proxy.la libgxs_event_stub.la libgxs_midb_agent.la
@@ -301,6 +301,7 @@ tests_utf8filter_SOURCES = tests/utf8filter.cpp
 tests_utf8filter_LDADD = ${libHX_LIBS} libgromox_common.la
 tests_utiltest_SOURCES = tests/utiltest.cpp
 tests_utiltest_LDADD = ${libHX_LIBS} libgromox_common.la libgromox_exrpc.la libgromox_mapi.la
+EXTRA_tests_utiltest_DEPENDENCIES = data/timezone.pak
 tests_vcard_SOURCES = tests/vcard.cpp
 tests_vcard_LDADD = ${libHX_LIBS} libgromox_common.la libgromox_mapi.la
 tests_xoauth2_SOURCES = tests/xoauth2.cpp
