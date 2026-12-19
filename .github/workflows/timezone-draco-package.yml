@@ -1,0 +1,439 @@
+# Downstream Debian 13 package of the accepted minimal timezone candidate.
+# This workflow does not deploy to Draco.
+name: Draco timezone package
+
+on:
+  push:
+    branches: [deployment/timezone-draco]
+  workflow_dispatch:
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:13
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Add the grommunio Debian 13 repository
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          install -d /usr/share/keyrings
+          curl -fsSL https://download.grommunio.com/RPM-GPG-KEY-grommunio \
+            | gpg --dearmor -o /usr/share/keyrings/download.grommunio.com.gpg
+          printf '%s\n' \
+            'Types: deb' \
+            'URIs: https://download.grommunio.com/community/Debian_13' \
+            'Suites: Debian_13' \
+            'Components: main' \
+            'Signed-By: /usr/share/keyrings/download.grommunio.com.gpg' \
+            >/etc/apt/sources.list.d/grommunio.sources
+          apt-get update
+      - name: Install package-managed build dependencies
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get install -y --no-install-recommends \
+            autoconf automake binutils cmake g++ gcc gettext git \
+            init-system-helpers libcurl4-openssl-dev libesedb-dev libfmt-dev \
+            libgnutls28-dev libgsasl-dev libhx-dev libicu-dev libjsoncpp-dev \
+            libkrb5-dev libldap2-dev libmariadb-dev libolecf-dev libpam0g-dev \
+            libpff-dev libsqlite3-dev libssl-dev libtinyxml2-dev libtool \
+            libxml2-dev libxxhash-dev libzstd-dev make mariadb-server perl \
+            php-cli php-dev php-fpm pkgconf systemd systemd-sysv \
+            uuid-dev wmime-dev xz-utils zlib1g-dev
+      - name: Check out the deployment branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Confirm production sources match the accepted candidate
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git diff --exit-code 55c62659b3eb8c21a2329fb34b4e3fb85241770a -- \
+            . ':!.github' ':!packaging'
+      - name: Verify the official baseline package
+        run: |
+          set -euo pipefail
+          cd packaging/baseline
+          sha256sum -c SHA256SUMS
+          dpkg-deb -I gromox_3.15.19.mfcb0cd4c-1+4.1_amd64.deb \
+            | grep -F "Version: 3.15.19.mfcb0cd4c-1+4.1"
+          cp gromox_3.15.19.mfcb0cd4c-1+4.1_amd64.deb /tmp/gromox-base.deb
+      - name: Build and stage
+        run: |
+          set -euo pipefail
+          ./qconf --prefix=/usr --libdir=/usr/lib/x86_64-linux-gnu
+          make -j"$(nproc)" 2>&1 | tee /tmp/gromox-build.log
+          make install DESTDIR="$PWD/stage" 2>&1 | tee /tmp/gromox-install.log
+          test -f stage/usr/share/gromox/timezone.pak
+          find stage -name mapi.so -print | grep -q .
+          mkdir -p dist
+          cp /tmp/gromox-build.log /tmp/gromox-install.log dist/
+      - name: Assemble the Debian package
+        run: |
+          set -euo pipefail
+          base_ver=3.15.19.mfcb0cd4c-1+4.1
+          ver="${base_ver}+draco1"
+          printf '%s\n' "$base_ver" >/tmp/gromox-base.ver
+          printf '%s\n' "$ver" >/tmp/gromox-local.ver
+          rm -rf /tmp/base
+          mkdir -p /tmp/base/data
+          dpkg-deb -e /tmp/gromox-base.deb /tmp/base
+          dpkg-deb -x /tmp/gromox-base.deb /tmp/base/data
+          mkdir -p stage/etc
+          cp -a /tmp/base/data/etc/. stage/etc/
+          dpkg --compare-versions "$ver" gt "$base_ver"
+          size=$(du -sk stage | cut -f1)
+          rm -rf /tmp/debroot
+          mkdir -p /tmp/debroot/DEBIAN
+          cp -a stage/. /tmp/debroot/
+          for script in config postinst postrm conffiles triggers shlibs; do
+            cp -a "/tmp/base/${script}" "/tmp/debroot/DEBIAN/${script}"
+            cmp "/tmp/base/${script}" "/tmp/debroot/DEBIAN/${script}"
+          done
+          sed -e "s/^Version: .*/Version: ${ver}/" \
+              -e "s/^Installed-Size: .*/Installed-Size: ${size}/" \
+              /tmp/base/control > /tmp/debroot/DEBIAN/control
+          grep -F "Version: ${ver}" /tmp/debroot/DEBIAN/control
+          diff -u <(grep '^Depends:' /tmp/base/control) <(grep '^Depends:' /tmp/debroot/DEBIAN/control)
+          diff -u <(grep '^Recommends:' /tmp/base/control) <(grep '^Recommends:' /tmp/debroot/DEBIAN/control)
+          (
+            cd /tmp/debroot
+            find . -type f ! -path './DEBIAN/*' -printf '%P\0' | sort -z \
+              | xargs -0 md5sum > DEBIAN/md5sums
+          )
+          mkdir -p dist
+          dpkg-deb --root-owner-group -Zxz --build /tmp/debroot \
+            "dist/gromox_${ver}_amd64.deb"
+          test -f "dist/gromox_${ver}_amd64.deb"
+          (
+            cd dist
+            sha256sum "gromox_${ver}_amd64.deb" > SHA256SUMS
+          )
+      - name: Compare packaged runtime files with the official package
+        run: |
+          set -euo pipefail
+          ver=$(cat /tmp/gromox-local.ver)
+          rm -rf /tmp/official /tmp/custom
+          mkdir -p /tmp/official /tmp/custom
+          dpkg-deb -x /tmp/gromox-base.deb /tmp/official
+          dpkg-deb -x "dist/gromox_${ver}_amd64.deb" /tmp/custom
+          python3 - <<'PY' | tee dist/package-compare.txt
+          import os, stat, hashlib
+          official = "/tmp/official"
+          custom = "/tmp/custom"
+          def walk(root):
+              out = {}
+              for dirpath, dirnames, filenames in os.walk(root):
+                  for name in filenames + dirnames:
+                      path = os.path.join(dirpath, name)
+                      rel = os.path.relpath(path, root).replace("\\", "/")
+                      st = os.lstat(path)
+                      out[rel] = st
+              return out
+          o = walk(official)
+          c = walk(custom)
+          missing = sorted(set(o) - set(c))
+          extra = sorted(set(c) - set(o))
+          print("official files", len(o))
+          print("custom files", len(c))
+          print("missing from custom", len(missing))
+          for rel in missing:
+              print("MISSING", rel)
+          print("extra in custom", len(extra))
+          for rel in extra:
+              print("EXTRA", rel)
+          mode_mismatch = []
+          content_mismatch = []
+          expected_content = {"usr/share/gromox/timezone.pak"}
+          for rel in sorted(set(o) & set(c)):
+              if stat.S_IFMT(o[rel].st_mode) != stat.S_IFMT(c[rel].st_mode):
+                  mode_mismatch.append(rel + " type")
+                  continue
+              if stat.S_IMODE(o[rel].st_mode) != stat.S_IMODE(c[rel].st_mode):
+                  mode_mismatch.append("%s %04o != %04o" % (rel, stat.S_IMODE(o[rel].st_mode), stat.S_IMODE(c[rel].st_mode)))
+              if stat.S_ISREG(o[rel].st_mode):
+                  def digest(root):
+                      h = hashlib.sha256()
+                      with open(os.path.join(root, rel), "rb") as f:
+                          for chunk in iter(lambda: f.read(1 << 20), b""):
+                              h.update(chunk)
+                      return h.hexdigest()
+                  if digest(official) != digest(custom):
+                      content_mismatch.append(rel)
+          print("mode mismatches", len(mode_mismatch))
+          for item in mode_mismatch:
+              print("MODE", item)
+          print("content mismatches", len(content_mismatch))
+          for rel in content_mismatch:
+              kind = "EXPECTED" if rel in expected_content or rel.endswith(".so") or ".so." in rel or rel.startswith("usr/libexec/") or rel.startswith("usr/sbin/") or rel.startswith("usr/lib/php/") else "OTHER"
+              print(kind, rel)
+          if missing:
+              raise SystemExit("custom package is missing official runtime paths")
+          unexpected = [rel for rel in content_mismatch if not (
+              rel == "usr/share/gromox/timezone.pak"
+              or rel.endswith(".so") or ".so." in rel
+              or rel.startswith("usr/libexec/")
+              or rel.startswith("usr/sbin/")
+              or rel.startswith("usr/lib/php/")
+              or rel.startswith("usr/share/man/")
+          )]
+          if unexpected:
+              raise SystemExit("unexpected content differences: " + ", ".join(unexpected))
+          PY
+          dpkg-deb -e "dist/gromox_${ver}_amd64.deb" /tmp/custom-ctl
+          for script in config postinst postrm conffiles triggers shlibs; do
+            cmp "/tmp/base/${script}" "/tmp/custom-ctl/${script}"
+          done
+          echo "maintainer scripts match official package" | tee -a dist/package-compare.txt
+      - name: Verify packaged timezone.pak contents
+        run: |
+          set -euo pipefail
+          ver=$(cat /tmp/gromox-local.ver)
+          rm -rf /tmp/pak
+          mkdir -p /tmp/pak
+          dpkg-deb -x "dist/gromox_${ver}_amd64.deb" /tmp/pak
+          python3 - <<'PY' | tee dist/timezone-pak.txt
+          import struct, pathlib
+          pak = pathlib.Path("/tmp/pak/usr/share/gromox/timezone.pak").read_bytes()
+          assert pak[:4] == b"PACK"
+          count_area = struct.unpack_from("<I", pak, 8)[0]
+          entries = {}
+          off = 12
+          end = 12 + count_area
+          while off < end:
+              name = pak[off:off+56].split(b"\0", 1)[0].decode()
+              data_off, size = struct.unpack_from("<II", pak, off+56)
+              entries[name] = pak[data_off:data_off+size]
+              off += 64
+          for member in ("Alberta.tzd", "British_Columbia.tzd", "Manitoba.tzd", "windowsZones.xml"):
+              if member not in entries:
+                  raise SystemExit("timezone.pak missing " + member)
+              print("present", member, "bytes", len(entries[member]))
+          xml = entries["windowsZones.xml"].decode()
+          checks = [
+              ('America/Vancouver', 'British Columbia Standard Time'),
+              ('America/Edmonton', 'Alberta Standard Time'),
+              ('America/Winnipeg', 'Manitoba Standard Time'),
+              ('America/Inuvik', 'Mountain Standard Time'),
+              ('America/Cambridge_Bay', 'Mountain Standard Time'),
+              ('America/Los_Angeles', 'Pacific Standard Time'),
+              ('America/Denver', 'Mountain Standard Time'),
+              ('America/Chicago', 'Central Standard Time'),
+          ]
+          def mapped(iana):
+              needle = iana.lower()
+              pos = 0
+              while True:
+                  i = xml.find("<mapZone ", pos)
+                  if i < 0:
+                      return None
+                  j = xml.find("/>", i)
+                  line = xml[i:j]
+                  pos = j + 2
+                  if 'type="' not in line or 'other="' not in line:
+                      continue
+                  types = line.split('type="', 1)[1].split('"', 1)[0].lower().split()
+                  other = line.split('other="', 1)[1].split('"', 1)[0]
+                  if needle in types:
+                      return other
+          for iana, expected in checks:
+              got = mapped(iana)
+              print(iana, "->", got)
+              if got != expected:
+                  raise SystemExit("%s mapped to %s, expected %s" % (iana, got, expected))
+          PY
+      - name: Install, upgrade, runtime lookup, services, and rollback
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          base_ver=$(cat /tmp/gromox-base.ver)
+          ver=$(cat /tmp/gromox-local.ver)
+          apt-get install -y --no-install-recommends /tmp/gromox-base.deb
+          test "$(dpkg-query -W -f '${Version}' gromox)" = "$base_ver"
+          official_pak=$(sha256sum /usr/share/gromox/timezone.pak | cut -d' ' -f1)
+          marker="draco-config-preserve-$(date +%s)"
+          printf '\n; %s\n' "$marker" >> /etc/php/8.4/fpm/pool.d/gromox.conf
+          mkdir -p /etc/gromox
+          printf 'marker=%s\n' "$marker" > /etc/gromox/http.cfg
+          chmod 0640 /etc/gromox/http.cfg
+          apt-get install -y --no-install-recommends "./dist/gromox_${ver}_amd64.deb"
+          test "$(dpkg-query -W -f '${Version}' gromox)" = "$ver"
+          grep -F "$marker" /etc/php/8.4/fpm/pool.d/gromox.conf
+          grep -F "$marker" /etc/gromox/http.cfg
+          upgraded_pak=$(sha256sum /usr/share/gromox/timezone.pak | cut -d' ' -f1)
+          test "$upgraded_pak" != "$official_pak"
+          make -j"$(nproc)" tools/tzdump
+          ./tools/tzdump -z America/Edmonton America/Vancouver America/Winnipeg \
+            America/Inuvik America/Cambridge_Bay America/Los_Angeles \
+            America/Denver America/Chicago | tee /tmp/tzdump-installed.log
+          grep -F "name = Alberta Standard Time" /tmp/tzdump-installed.log
+          grep -F "name = British Columbia Standard Time" /tmp/tzdump-installed.log
+          grep -F "name = Manitoba Standard Time" /tmp/tzdump-installed.log
+          test "$(grep -c 'name = Mountain Standard Time' /tmp/tzdump-installed.log)" -ge 3
+          grep -F "name = Pacific Standard Time" /tmp/tzdump-installed.log
+          grep -F "name = Central Standard Time" /tmp/tzdump-installed.log
+          php -d extension=mapi.so -r '
+            function tz_key($blob) {
+              $cch = unpack("v", substr($blob, 6, 2))[1];
+              return iconv("UTF-16LE", "UTF-8", substr($blob, 8, $cch * 2));
+            }
+            $expect = [
+              "America/Edmonton" => "Alberta Standard Time",
+              "America/Vancouver" => "British Columbia Standard Time",
+              "America/Winnipeg" => "Manitoba Standard Time",
+              "America/Inuvik" => "Mountain Standard Time",
+              "America/Cambridge_Bay" => "Mountain Standard Time",
+              "America/Los_Angeles" => "Pacific Standard Time",
+              "America/Denver" => "Mountain Standard Time",
+              "America/Chicago" => "Central Standard Time",
+            ];
+            foreach ($expect as $iana => $name) {
+              $blob = mapi_ianatz_to_tzdef($iana);
+              if ($blob === false) { fwrite(STDERR, "$iana lookup failed\n"); exit(1); }
+              $got = tz_key($blob);
+              echo "$iana -> $got\n";
+              if ($got !== $name) { fwrite(STDERR, "$iana returned $got\n"); exit(1); }
+              file_put_contents("/tmp/" . str_replace("/", "_", $iana) . ".tzdef", $blob);
+            }
+          ' | tee /tmp/php-mapi-lookup.log
+          python3 - <<'PY' | tee /tmp/php-offset.log
+          import datetime, struct, pathlib
+          def decode(path):
+              b = pathlib.Path(path).read_bytes()
+              cch = struct.unpack_from("<H", b, 6)[0]
+              name = b[8:8+2*cch].decode("utf-16le")
+              off = 8 + 2*cch
+              crules = struct.unpack_from("<H", b, off)[0]
+              off += 2
+              rules = []
+              for _ in range(crules):
+                  r = b[off:off+66]
+                  off += 66
+                  rules.append({
+                      "flags": struct.unpack_from("<H", r, 4)[0],
+                      "year": struct.unpack_from("<h", r, 6)[0],
+                      "bias": struct.unpack_from("<i", r, 22)[0],
+                      "stdbias": struct.unpack_from("<i", r, 26)[0],
+                      "dstbias": struct.unpack_from("<i", r, 30)[0],
+                      "std": struct.unpack_from("<hhhhhhhh", r, 34),
+                      "dst": struct.unpack_from("<hhhhhhhh", r, 50),
+                  })
+              return name, rules
+          def nth_dow(year, month, dow, n):
+              if n == 5:
+                  d = datetime.date(year + (month==12), 1 if month==12 else month+1, 1) - datetime.timedelta(days=1)
+                  while d.weekday() != ((dow+6)%7):
+                      d -= datetime.timedelta(days=1)
+                  return d
+              d = datetime.date(year, month, 1)
+              py = (dow+6)%7
+              while d.weekday() != py:
+                  d += datetime.timedelta(days=1)
+              return d + datetime.timedelta(weeks=n-1)
+          def rule_for(rules, year):
+              for r in reversed(rules):
+                  if r["year"] == year or (r["flags"] & 2 and r["year"] <= year):
+                      return r
+              return rules[0]
+          def bias_at(rules, y, m, d, h, mi):
+              r = rule_for(rules, y)
+              local = datetime.datetime(y, m, d, h, mi)
+              if r["dst"][1] == 0 or r["std"][1] == 0:
+                  return r["bias"] + r["stdbias"]
+              dst = datetime.datetime.combine(nth_dow(y, r["dst"][1], r["dst"][2], r["dst"][3]), datetime.time(r["dst"][4], r["dst"][5]))
+              std = datetime.datetime.combine(nth_dow(y, r["std"][1], r["std"][2], r["std"][3]), datetime.time(r["std"][4], r["std"][5]))
+              in_dst = (dst <= local < std) if dst < std else (local >= dst or local < std)
+              return r["bias"] + (r["dstbias"] if in_dst else r["stdbias"])
+          samples = [(2025,1,15,12,0),(2025,7,15,12,0),(2026,1,1,0,0),(2026,3,8,3,30),(2026,11,15,12,0),(2027,1,1,0,0),(2027,7,15,12,0)]
+          expect = {
+              "America_Edmonton.tzdef": [420,360,420,360,360,360,360],
+              "America_Vancouver.tzdef": [480,420,480,420,420,420,420],
+              "America_Winnipeg.tzdef": [360,300,360,300,300,300,300],
+              "America_Los_Angeles.tzdef": [480,420,480,420,480,480,420],
+              "America_Denver.tzdef": [420,360,420,360,420,420,360],
+              "America_Chicago.tzdef": [360,300,360,300,360,360,300],
+              "America_Inuvik.tzdef": [420,360,420,360,420,420,360],
+              "America_Cambridge_Bay.tzdef": [420,360,420,360,420,420,360],
+          }
+          for fn, wanted in expect.items():
+              name, rules = decode("/tmp/" + fn)
+              got = [bias_at(rules, *s) for s in samples]
+              print(fn, name, got)
+              if got != wanted:
+                  raise SystemExit("%s offsets %s expected %s" % (fn, got, wanted))
+          PY
+          service mariadb start || mysqld_safe --datadir=/var/lib/mysql --user=mysql &
+          for i in $(seq 1 30); do mysqladmin ping --silent && break; sleep 1; done
+          mysqladmin ping
+          mysql -e "CREATE DATABASE IF NOT EXISTS email"
+          gromox-dbop -C
+          systemd-tmpfiles --create tmpfiles-gromox.conf || true
+          mkdir -p /run/gromox /var/lib/gromox /var/log/gromox
+          chown gromox:gromox /run/gromox /var/lib/gromox /var/log/gromox || true
+          if [[ -d /run/systemd/system ]]; then
+            systemctl start gromox-http.service gromox-zcore.service
+            systemctl is-active gromox-http.service gromox-zcore.service
+            echo "services started with systemd" | tee /tmp/gromox-service.log
+          else
+            echo "systemd is not PID 1 in this container; starting installed daemons directly" | tee /tmp/gromox-service.log
+            /usr/libexec/gromox/http >/tmp/gromox-http.log 2>&1 &
+            echo $! >/tmp/gromox-http.pid
+            /usr/libexec/gromox/zcore >/tmp/gromox-zcore.log 2>&1 &
+            echo $! >/tmp/gromox-zcore.pid
+            sleep 3
+            kill -0 "$(cat /tmp/gromox-http.pid)"
+            kill -0 "$(cat /tmp/gromox-zcore.pid)"
+            echo "http and zcore processes are running" | tee -a /tmp/gromox-service.log
+            cat /tmp/gromox-http.log /tmp/gromox-zcore.log | tee -a /tmp/gromox-service.log
+          fi
+          apt-get install -y --no-install-recommends --allow-downgrades /tmp/gromox-base.deb
+          test "$(dpkg-query -W -f '${Version}' gromox)" = "$base_ver"
+          test "$(sha256sum /usr/share/gromox/timezone.pak | cut -d' ' -f1)" = "$official_pak"
+          grep -F "$marker" /etc/php/8.4/fpm/pool.d/gromox.conf
+          grep -F "$marker" /etc/gromox/http.cfg
+          {
+            echo "official ${base_ver}"
+            echo "upgraded ${ver}"
+            echo "rolled back ${base_ver}"
+            echo "official timezone.pak ${official_pak}"
+            echo "upgraded timezone.pak ${upgraded_pak}"
+            echo "config marker preserved across upgrade and rollback"
+          } | tee /tmp/gromox-upgrade-rollback.log
+          mkdir -p dist
+          cp /tmp/tzdump-installed.log /tmp/php-mapi-lookup.log /tmp/php-offset.log \
+             /tmp/gromox-service.log /tmp/gromox-upgrade-rollback.log dist/
+          {
+            echo "candidate 55c62659b3eb8c21a2329fb34b4e3fb85241770a"
+            echo "baseline fcb0cd4c43c684392471d7ae78d76d9ed82691d1"
+            echo "package gromox_${ver}_amd64.deb"
+            echo
+            cat dist/package-compare.txt
+            echo
+            cat dist/timezone-pak.txt
+            echo
+            cat dist/php-mapi-lookup.log
+            echo
+            cat dist/php-offset.log
+            echo
+            cat dist/gromox-service.log
+            echo
+            cat dist/gromox-upgrade-rollback.log
+          } > dist/validation-report.txt
+          (
+            cd dist
+            sha256sum gromox_${ver}_amd64.deb SHA256SUMS >/dev/null
+            sha256sum * > SHA256SUMS
+          )
+      - name: Publish the package and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gromox-debian-13-amd64-draco
+          path: dist/
+          if-no-files-found: error
