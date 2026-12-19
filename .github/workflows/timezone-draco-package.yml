@@ -250,8 +250,8 @@ jobs:
           cat >/etc/gromox/mysql_adaptor.cfg <<EOF
           # ${marker}
           mysql_host=localhost
-          mysql_username=root
-          mysql_password=
+          mysql_username=gromox
+          mysql_password=gromox-test
           mysql_dbname=email
           EOF
           cat >/etc/gromox/gromox.cfg <<EOF
@@ -262,6 +262,8 @@ jobs:
           printf 'http_support_tls=false\n# %s\n' "$marker" >/etc/gromox/http.cfg
           chown grommunio:gromoxcf /etc/gromox/mysql_adaptor.cfg /etc/gromox/gromox.cfg /etc/gromox/http.cfg
           chmod 0640 /etc/gromox/mysql_adaptor.cfg /etc/gromox/gromox.cfg /etc/gromox/http.cfg
+          usermod -aG gromoxcf gromox || true
+          runuser -u gromox -- test -r /etc/gromox/mysql_adaptor.cfg
           apt-get install -y --no-install-recommends "./dist/gromox_${ver}_amd64.deb"
           test "$(dpkg-query -W -f '${Version}' gromox)" = "$ver"
           grep -F "$marker" /etc/php/8.4/fpm/pool.d/gromox.conf
@@ -379,6 +381,9 @@ jobs:
           for i in $(seq 1 40); do mysqladmin ping --silent && break; sleep 1; done
           mysqladmin ping
           mysql -e "CREATE DATABASE IF NOT EXISTS email"
+          mysql -e "CREATE USER IF NOT EXISTS 'gromox'@'localhost' IDENTIFIED BY 'gromox-test'"
+          mysql -e "GRANT ALL PRIVILEGES ON email.* TO 'gromox'@'localhost'"
+          mysql -e "FLUSH PRIVILEGES"
           gromox-dbop -C
           systemd-tmpfiles --create tmpfiles-gromox.conf || true
           chown gromox:gromox /run/gromox /var/lib/gromox /var/log/gromox || true
@@ -396,8 +401,12 @@ jobs:
             kill -0 "$(cat /tmp/gromox-http.pid)"
             kill -0 "$(cat /tmp/gromox-zcore.pid)"
             test -S /run/gromox/zcore.sock
-            echo "http and zcore processes are running" | tee -a /tmp/gromox-service.log
             cat /tmp/gromox-http.log /tmp/gromox-zcore.log | tee -a /tmp/gromox-service.log
+            if grep -E "Access denied|unobtainium|Failed to connect" /tmp/gromox-http.log /tmp/gromox-zcore.log; then
+              echo "service logs show a failed SQL initialization" >&2
+              exit 1
+            fi
+            echo "http and zcore processes are running" | tee -a /tmp/gromox-service.log
             kill "$(cat /tmp/gromox-http.pid)" "$(cat /tmp/gromox-zcore.pid)" || true
           fi
           apt-get install -y --no-install-recommends --allow-downgrades /tmp/gromox-base.deb
