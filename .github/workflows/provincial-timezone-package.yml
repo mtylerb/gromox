@@ -61,10 +61,17 @@ jobs:
       - name: Assemble the Debian package
         run: |
           set -euo pipefail
-          base_ver=3.15.19.mfcb0cd4c-1+4.1
+          curl -fsSL -o /tmp/gromox-Packages \
+            "https://download.grommunio.com/community/Debian_13/dists/Debian_13/main/binary-amd64/Packages"
+          base_ver=$(awk '$1=="Package:" {pkg=$2} pkg=="gromox" && $1=="Version:" {print $2; exit}' /tmp/gromox-Packages)
+          filename=$(awk '$1=="Package:" {pkg=$2} pkg=="gromox" && $1=="Filename:" {print $2; exit}' /tmp/gromox-Packages)
+          test -n "$base_ver"
+          test -n "$filename"
           ver="${base_ver}+draco1"
+          printf '%s\n' "$base_ver" >/tmp/gromox-base.ver
+          printf '%s\n' "$ver" >/tmp/gromox-local.ver
           curl -fsSL -o /tmp/gromox-base.deb \
-            "https://download.grommunio.com/community/Debian_13/pool/main/g/gromox/gromox_3.15.19.mfcb0cd4c-1%2B4.1_amd64.deb"
+            "https://download.grommunio.com/community/Debian_13/${filename}"
           dpkg-deb -I /tmp/gromox-base.deb | grep -F "Version: ${base_ver}"
           rm -rf /tmp/base
           mkdir -p /tmp/base/data
@@ -113,8 +120,8 @@ jobs:
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
-          base_ver=3.15.19.mfcb0cd4c-1+4.1
-          ver="${base_ver}+draco1"
+          base_ver=$(cat /tmp/gromox-base.ver)
+          ver=$(cat /tmp/gromox-local.ver)
           apt-get install -y --no-install-recommends "gromox=${base_ver}"
           test "$(dpkg-query -W -f '${Version}' gromox)" = "$base_ver"
           official_pak=$(sha256sum /usr/share/gromox/timezone.pak | cut -d' ' -f1)
