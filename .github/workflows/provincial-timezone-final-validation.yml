@@ -1,0 +1,122 @@
+# Final validation of the accepted minimal timezone patch.
+# This workflow does not package or deploy.
+name: Provincial timezone final validation
+
+on:
+  push:
+    branches: [review/canadian-timezone-final-validation]
+  workflow_dispatch:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:13
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Debian 13 build dependencies
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            autoconf automake ca-certificates cmake g++ gcc gettext git \
+            libcurl4-openssl-dev libfmt-dev libgnutls28-dev libgsasl-dev \
+            libicu-dev libjsoncpp-dev libkrb5-dev libldap2-dev libmariadb-dev \
+            libsqlite3-dev libssl-dev libtinyxml2-dev libtool libxml2-dev \
+            libxxhash-dev libzstd-dev make perl pkgconf uuid-dev zlib1g-dev
+      - name: Check out the accepted minimal candidate
+        uses: actions/checkout@v4
+        with:
+          ref: 55c62659b3eb8c21a2329fb34b4e3fb85241770a
+          fetch-depth: 0
+      - name: Build libHX and wmime
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/jengelh/libHX.git /tmp/libHX
+          (cd /tmp/libHX && ./qconf && make -j"$(nproc)" && make install)
+          git clone --depth 1 https://github.com/grommunio/wmime.git /tmp/wmime
+          cmake -S /tmp/wmime -B /tmp/wmime/build \
+            -DVMIME_SENDMAIL_PATH:STRING="/usr/sbin/sendmail" \
+            -DVMIME_BUILD_SAMPLES:BOOL=OFF \
+            -DVMIME_BUILD_STATIC_LIBRARY:BOOL=OFF
+          cmake --build /tmp/wmime/build -j"$(nproc)"
+          cmake --install /tmp/wmime/build
+          echo /usr/local/lib >/etc/ld.so.conf.d/usr-local.conf
+          ldconfig
+      - name: In-tree native regression tests
+        run: |
+          set -euo pipefail
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          test "$(git rev-parse HEAD)" = "55c62659b3eb8c21a2329fb34b4e3fb85241770a"
+          ./qconf --without-php
+          make include/gromox/paths.h
+          make -j"$(nproc)" tests/utiltest tools/tzdump
+          test -f data/timezone.pak
+          ./tests/utiltest
+          rm -f data/timezone.pak tests/utiltest
+          make -j"$(nproc)" tests/utiltest
+          test -f data/timezone.pak
+          ./tests/utiltest
+      - name: Fail against the original upstream archive
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cp data/timezone.pak /tmp/corrected-timezone.pak
+          git show fcb0cd4c43c684392471d7ae78d76d9ed82691d1:data/windowsZones.xml \
+            > data/windowsZones.xml
+          mapfile -t upstream_tzd < <(
+            git show fcb0cd4c43c684392471d7ae78d76d9ed82691d1:Makefile.am \
+              | awk '/^tzd_files / {sub(/^tzd_files \+?= /, ""); print}'
+          )
+          ./tools/mpak.sh "$PWD" "${upstream_tzd[@]}" > data/timezone.pak
+          if ./tests/utiltest; then
+            echo "utiltest unexpectedly passed against the upstream archive"
+            exit 1
+          fi
+          echo "utiltest failed against the upstream archive as required"
+          git checkout -- data/windowsZones.xml
+          cp /tmp/corrected-timezone.pak data/timezone.pak
+          ./tests/utiltest
+          echo "utiltest passed against the corrected archive"
+      - name: Out-of-tree build
+        run: |
+          set -euo pipefail
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          src="$PWD"
+          make distclean
+          mkdir /tmp/gromox-vpath
+          cd /tmp/gromox-vpath
+          "$src/qconf" --without-php
+          make include/gromox/paths.h
+          make -j"$(nproc)" tests/utiltest
+          test -f data/timezone.pak
+          test ! -e "$src/data/timezone.pak"
+          make check TESTS=tests/utiltest
+      - name: Installed runtime lookup through existing APIs
+        run: |
+          set -euo pipefail
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cd "$GITHUB_WORKSPACE"
+          make distclean
+          ./qconf --prefix=/usr --without-php
+          make include/gromox/paths.h
+          make -j"$(nproc)" tools/tzdump
+          make install
+          test -f /usr/share/gromox/timezone.pak
+          ./tools/tzdump -z America/Edmonton America/Vancouver America/Winnipeg \
+            | tee /tmp/tzdump-installed.log
+          grep -F "name = Alberta Standard Time" /tmp/tzdump-installed.log
+          grep -F "name = British Columbia Standard Time" /tmp/tzdump-installed.log
+          grep -F "name = Manitoba Standard Time" /tmp/tzdump-installed.log
+          ./tools/tzdump -z America/Cambridge_Bay America/Inuvik America/Los_Angeles \
+            America/Denver America/Chicago America/Rankin_Inlet America/Resolute \
+            | tee /tmp/tzdump-preserved.log
+          grep -F "name = Mountain Standard Time" /tmp/tzdump-preserved.log
+          grep -F "name = Pacific Standard Time" /tmp/tzdump-preserved.log
+          grep -F "name = Central Standard Time" /tmp/tzdump-preserved.log
