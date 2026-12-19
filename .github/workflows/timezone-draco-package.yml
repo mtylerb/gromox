@@ -69,10 +69,11 @@ jobs:
           set -euo pipefail
           ./qconf --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
             --libdir=/usr/lib/x86_64-linux-gnu
-          make -j"$(nproc)" data/timezone.pak tools/tzdump 2>&1 | tee /tmp/gromox-build.log
+          mkdir -p dist
+          make include/gromox/paths.h data/timezone.pak 2>&1 | tee /tmp/gromox-build.log
+          make -j"$(nproc)" tools/tzdump 2>&1 | tee -a /tmp/gromox-build.log
           test -f data/timezone.pak
           test -x tools/tzdump
-          mkdir -p dist
           cp /tmp/gromox-build.log dist/
       - name: Assemble the Debian package from the official baseline
         run: |
