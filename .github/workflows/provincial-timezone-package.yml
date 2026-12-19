@@ -62,7 +62,7 @@ jobs:
         run: |
           set -euo pipefail
           base_ver=3.15.19.mfcb0cd4c-1+4.1
-          ver="${base_ver}~tzreview1"
+          ver="${base_ver}+draco1"
           curl -fsSL -o /tmp/gromox-base.deb \
             "https://download.grommunio.com/community/Debian_13/pool/main/g/gromox/gromox_3.15.19.mfcb0cd4c-1%2B4.1_amd64.deb"
           dpkg-deb -I /tmp/gromox-base.deb | grep -F "Version: ${base_ver}"
@@ -72,7 +72,7 @@ jobs:
           dpkg-deb -x /tmp/gromox-base.deb /tmp/base/data
           mkdir -p stage/etc
           cp -a /tmp/base/data/etc/. stage/etc/
-          dpkg --compare-versions "$ver" lt "$base_ver"
+          dpkg --compare-versions "$ver" gt "$base_ver"
           size=$(du -sk stage | cut -f1)
           rm -rf /tmp/debroot
           mkdir -p /tmp/debroot/DEBIAN
@@ -109,24 +109,42 @@ jobs:
             echo
             echo "maintainer scripts match ${base_ver}"
           } | tee dist/package-info.txt
-      - name: Install the package and repeat the timezone tests
+      - name: Upgrade from the official package and roll back
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
-          ver=3.15.19.mfcb0cd4c-1+4.1~tzreview1
+          base_ver=3.15.19.mfcb0cd4c-1+4.1
+          ver="${base_ver}+draco1"
+          apt-get install -y --no-install-recommends "gromox=${base_ver}"
+          test "$(dpkg-query -W -f '${Version}' gromox)" = "$base_ver"
+          official_pak=$(sha256sum /usr/share/gromox/timezone.pak | cut -d' ' -f1)
           apt-get install -y --no-install-recommends "./dist/gromox_${ver}_amd64.deb"
           test "$(dpkg-query -W -f '${Version}' gromox)" = "$ver"
           test -f /usr/share/gromox/timezone.pak
+          upgraded_pak=$(sha256sum /usr/share/gromox/timezone.pak | cut -d' ' -f1)
+          test "$upgraded_pak" != "$official_pak"
           (
             cd /tmp
             "$GITHUB_WORKSPACE/tests/utiltest"
           ) 2>&1 | tee /tmp/gromox-test-installed.log
+          apt-get install -y --no-install-recommends --allow-downgrades /tmp/gromox-base.deb
+          test "$(dpkg-query -W -f '${Version}' gromox)" = "$base_ver"
+          test "$(sha256sum /usr/share/gromox/timezone.pak | cut -d' ' -f1)" = "$official_pak"
+          {
+            echo "official ${base_ver}"
+            echo "upgraded ${ver}"
+            echo "rolled back ${base_ver}"
+            echo "official timezone.pak ${official_pak}"
+            echo "upgraded timezone.pak ${upgraded_pak}"
+          } | tee /tmp/gromox-upgrade-rollback.log
           cp /tmp/gromox-build.log /tmp/gromox-install.log \
-             /tmp/gromox-test-build.log /tmp/gromox-test-installed.log dist/
+             /tmp/gromox-test-build.log /tmp/gromox-test-installed.log \
+             /tmp/gromox-upgrade-rollback.log dist/
           (
             cd dist
             sha256sum gromox-build.log gromox-install.log \
-              gromox-test-build.log gromox-test-installed.log package-info.txt \
+              gromox-test-build.log gromox-test-installed.log \
+              gromox-upgrade-rollback.log package-info.txt \
               >> SHA256SUMS
           )
       - name: Publish the package and results
