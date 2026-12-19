@@ -301,8 +301,6 @@ tests_utf8filter_SOURCES = tests/utf8filter.cpp
 tests_utf8filter_LDADD = ${libHX_LIBS} libgromox_common.la
 tests_utiltest_SOURCES = tests/utiltest.cpp
 tests_utiltest_LDADD = ${libHX_LIBS} libgromox_common.la libgromox_exrpc.la libgromox_mapi.la
-# Provincial cases read the built timezone archive.
-tests/utiltest$(EXEEXT): data/timezone.pak
 tests_vcard_SOURCES = tests/vcard.cpp
 tests_vcard_LDADD = ${libHX_LIBS} libgromox_common.la libgromox_mapi.la
 tests_xoauth2_SOURCES = tests/xoauth2.cpp
