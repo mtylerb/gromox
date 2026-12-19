@@ -65,10 +65,11 @@ jobs:
           ver="${base_ver}~tzreview1"
           curl -fsSL -o /tmp/gromox-base.deb \
             "https://download.grommunio.com/community/Debian_13/pool/main/g/gromox/gromox_3.15.19.mfcb0cd4c-1%2B4.1_amd64.deb"
+          dpkg-deb -I /tmp/gromox-base.deb | grep -F "Version: ${base_ver}"
           rm -rf /tmp/base
           mkdir -p /tmp/base/data
-          tar -xOf /tmp/gromox-base.deb control.tar.xz | tar -xJ -C /tmp/base
-          tar -xOf /tmp/gromox-base.deb data.tar.xz | tar -xJ -C /tmp/base/data
+          dpkg-deb -e /tmp/gromox-base.deb /tmp/base
+          dpkg-deb -x /tmp/gromox-base.deb /tmp/base/data
           mkdir -p stage/etc
           cp -a /tmp/base/data/etc/. stage/etc/
           dpkg --compare-versions "$ver" lt "$base_ver"
