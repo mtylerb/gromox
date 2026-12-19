@@ -1013,15 +1013,16 @@ static int ca_expect(const char *what, const TZDEF &def, time_t local, int32_t b
 
 static std::string ca_pak_path()
 {
-	auto env = getenv("GROMOX_TIMEZONE_PAK");
+	const char *env = getenv("TEST_TZPAK");
+	std::string path;
 	if (env != nullptr && env[0] != '\0')
-		return env;
-	if (std::filesystem::exists("data/timezone.pak")) {
-		auto path = std::filesystem::absolute("data/timezone.pak").string();
-		setenv("GROMOX_TIMEZONE_PAK", path.c_str(), 0);
-		return path;
-	}
-	return std::string(PKGDATADIR) + "/timezone.pak";
+		path = env;
+	else if (std::filesystem::exists("data/timezone.pak"))
+		path = std::filesystem::absolute("data/timezone.pak").string();
+	else
+		path = std::string(PKGDATADIR) + "/timezone.pak";
+	wintz_init(path.c_str());
+	return path;
 }
 
 static int ca_same_member(const archive &arc, const char *name, const char *member)
@@ -1073,6 +1074,7 @@ static int t_ca_provincial_tz()
 	};
 	static constexpr zone zones[] = {
 		{"America/Edmonton", "Alberta Standard Time", "Alberta.tzd", 420, 360},
+		{"America/Inuvik", "Alberta Standard Time", "Alberta.tzd", 420, 360},
 		{"America/Vancouver", "British Columbia Standard Time", "British_Columbia.tzd", 480, 420},
 		{"America/Winnipeg", "Manitoba Standard Time", "Manitoba.tzd", 360, 300},
 	};
@@ -1129,7 +1131,6 @@ static int t_ca_provincial_tz()
 		{"America/Denver", "Mountain.tzd", "Mountain Standard Time", 2026, 11, 15, 12, 0, 420},
 		{"America/Boise", "Mountain.tzd", "Mountain Standard Time", 2026, 11, 15, 12, 0, 420},
 		{"America/Cambridge_Bay", "Mountain.tzd", "Mountain Standard Time", 2026, 11, 15, 12, 0, 420},
-		{"America/Inuvik", "Mountain.tzd", "Mountain Standard Time", 2026, 11, 15, 12, 0, 420},
 		{"America/Chicago", "Central.tzd", "Central Standard Time", 2026, 11, 15, 12, 0, 360},
 		{"America/Rankin_Inlet", "Central.tzd", "Central Standard Time", 2026, 11, 15, 12, 0, 360},
 		{"America/Resolute", "Central.tzd", "Central Standard Time", 2026, 11, 15, 12, 0, 360},

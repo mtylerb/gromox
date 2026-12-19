@@ -4,7 +4,6 @@
 #define _GNU_SOURCE 1 /* strcasestr */
 #include <cerrno>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -25,6 +24,7 @@ using namespace gromox;
 
 static std::once_flag wintz_once;
 static errno_t wintz_load_err{0};
+static std::string wintz_pak_file;
 static gromox::archive tzd_archive;
 static std::unordered_map<std::string, std::string> iana_to_wzone;
 static std::unordered_map<std::string, std::string> wzone_to_tzdef;
@@ -107,11 +107,8 @@ static void wintz_load_links()
 
 static errno_t wintz_load_tables()
 {
-	/* Tests set this to the just-built archive. Production uses the installed one. */
-	const char *pak = PKGDATADIR "/timezone.pak";
-	auto env = getenv("GROMOX_TIMEZONE_PAK");
-	if (env != nullptr && env[0] != '\0')
-		pak = env;
+	/* wintz_init may select the build-tree archive before the first lookup. */
+	const char *pak = wintz_pak_file.empty() ? PKGDATADIR "/timezone.pak" : wintz_pak_file.c_str();
 	auto err = tzd_archive.open(pak);
 	if (err == ENOENT) {
 		return 0;
@@ -137,6 +134,18 @@ static errno_t wintz_load_once()
 }
 
 namespace gromox {
+
+/**
+ * Select the timezone archive used by the first lookup.
+ * Tests pass the archive just built under the build directory. Production
+ * leaves this unset and reads PKGDATADIR/timezone.pak. The choice is fixed
+ * by the first lookup.
+ */
+void wintz_init(const char *pak_file)
+{
+	if (pak_file != nullptr && pak_file[0] != '\0')
+		wintz_pak_file = pak_file;
+}
 
 /**
  * Shorten a Windows zone name to the name layout used in the

@@ -142,6 +142,7 @@ extern GX_EXPORT bool cpid_cstr_compatible(cpid_t);
 extern GX_EXPORT bool cset_cstr_compatible(const char *);
 extern GX_EXPORT bool setup_utf8_locale();
 extern GX_EXPORT int iconv_validate();
+extern GX_EXPORT void wintz_init(const char *pak_file = nullptr);
 extern GX_EXPORT const std::string_view *ianatz_to_tzdef(const char *);
 extern GX_EXPORT const std::string_view *wintz_to_tzdef(const char *);
 extern GX_EXPORT std::vector<std::string_view> wintz_all_tzdefs();
