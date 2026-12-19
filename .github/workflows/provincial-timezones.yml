@@ -1,5 +1,5 @@
 # Build the provincial timezone cases on Debian 13 and run tests/utiltest.
-# This is a review workflow. It is not part of the timezone definition patch.
+# This is a review workflow. It tests fix/canadian-timezone-minimal.
 name: Provincial timezone tests
 
 on:
@@ -29,6 +29,12 @@ jobs:
             libxxhash-dev libzstd-dev make perl pkgconf uuid-dev zlib1g-dev
       - name: Check out Gromox
         uses: actions/checkout@v4
+      - name: Check out the minimal candidate
+        run: |
+          set -euo pipefail
+          git fetch origin fix/canadian-timezone-minimal
+          git checkout --detach origin/fix/canadian-timezone-minimal
+          git rev-parse HEAD
       - name: Build libHX and wmime
         run: |
           set -euo pipefail

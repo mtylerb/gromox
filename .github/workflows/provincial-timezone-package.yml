@@ -1,10 +1,8 @@
 # Debian 13 amd64 package of the provincial timezone review.
-# Review branch only. This does not publish to a repository and does not deploy.
+# Packaging is stopped. This workflow no longer runs on push.
 name: Provincial timezone package
 
 on:
-  push:
-    branches: [review/canadian-timezone-tests]
   workflow_dispatch:
 
 jobs:
