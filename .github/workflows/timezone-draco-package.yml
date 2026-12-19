@@ -33,7 +33,7 @@ jobs:
             'Signed-By: /usr/share/keyrings/download.grommunio.com.gpg' \
             >/etc/apt/sources.list.d/grommunio.sources
           apt-get update
-      - name: Install package-managed build dependencies
+      - name: Install package-managed build and validation dependencies
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
@@ -43,9 +43,9 @@ jobs:
             libgnutls28-dev libgsasl-dev libhx-dev libicu-dev libjsoncpp-dev \
             libkrb5-dev libldap2-dev libmariadb-dev libolecf-dev libpam0g-dev \
             libpff-dev libsqlite3-dev libssl-dev libtinyxml2-dev libtool \
-            libxml2-dev libxxhash-dev libzstd-dev make mariadb-server perl \
-            php-cli php-dev php-fpm pkgconf systemd systemd-sysv \
-            uuid-dev wmime-dev xz-utils zlib1g-dev
+            libxml2-dev libxxhash-dev libzstd-dev make mariadb-client \
+            mariadb-server perl php-cli php-dev php-fpm pkgconf python3 \
+            systemd systemd-sysv uuid-dev wmime-dev xz-utils zlib1g-dev
       - name: Check out the deployment branch
         uses: actions/checkout@v4
         with:
@@ -64,44 +64,34 @@ jobs:
           dpkg-deb -I gromox_3.15.19.mfcb0cd4c-1+4.1_amd64.deb \
             | grep -F "Version: 3.15.19.mfcb0cd4c-1+4.1"
           cp gromox_3.15.19.mfcb0cd4c-1+4.1_amd64.deb /tmp/gromox-base.deb
-      - name: Build and stage
+      - name: Build the candidate timezone archive and lookup tool
         run: |
           set -euo pipefail
-          ./qconf --prefix=/usr --libdir=/usr/lib/x86_64-linux-gnu
-          make -j"$(nproc)" 2>&1 | tee /tmp/gromox-build.log
-          make install DESTDIR="$PWD/stage" 2>&1 | tee /tmp/gromox-install.log
-          test -f stage/usr/share/gromox/timezone.pak
-          find stage -name mapi.so -print | grep -q .
+          ./qconf --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
+            --libdir=/usr/lib/x86_64-linux-gnu
+          make -j"$(nproc)" data/timezone.pak tools/tzdump 2>&1 | tee /tmp/gromox-build.log
+          test -f data/timezone.pak
+          test -x tools/tzdump
           mkdir -p dist
-          cp /tmp/gromox-build.log /tmp/gromox-install.log dist/
-      - name: Assemble the Debian package
+          cp /tmp/gromox-build.log dist/
+      - name: Assemble the Debian package from the official baseline
         run: |
           set -euo pipefail
           base_ver=3.15.19.mfcb0cd4c-1+4.1
           ver="${base_ver}+draco1"
           printf '%s\n' "$base_ver" >/tmp/gromox-base.ver
           printf '%s\n' "$ver" >/tmp/gromox-local.ver
-          rm -rf /tmp/base
-          mkdir -p /tmp/base/data
-          dpkg-deb -e /tmp/gromox-base.deb /tmp/base
-          dpkg-deb -x /tmp/gromox-base.deb /tmp/base/data
-          mkdir -p stage/etc
-          cp -a /tmp/base/data/etc/. stage/etc/
-          dpkg --compare-versions "$ver" gt "$base_ver"
-          size=$(du -sk stage | cut -f1)
           rm -rf /tmp/debroot
-          mkdir -p /tmp/debroot/DEBIAN
-          cp -a stage/. /tmp/debroot/
-          for script in config postinst postrm conffiles triggers shlibs; do
-            cp -a "/tmp/base/${script}" "/tmp/debroot/DEBIAN/${script}"
-            cmp "/tmp/base/${script}" "/tmp/debroot/DEBIAN/${script}"
-          done
+          dpkg-deb -R /tmp/gromox-base.deb /tmp/debroot
+          pak_mode=$(stat -c '%a' /tmp/debroot/usr/share/gromox/timezone.pak)
+          install -m "$pak_mode" data/timezone.pak /tmp/debroot/usr/share/gromox/timezone.pak
+          dpkg --compare-versions "$ver" gt "$base_ver"
+          size=$(du -sk --exclude=DEBIAN /tmp/debroot | cut -f1)
           sed -e "s/^Version: .*/Version: ${ver}/" \
               -e "s/^Installed-Size: .*/Installed-Size: ${size}/" \
-              /tmp/base/control > /tmp/debroot/DEBIAN/control
+              /tmp/debroot/DEBIAN/control > /tmp/control.new
+          mv /tmp/control.new /tmp/debroot/DEBIAN/control
           grep -F "Version: ${ver}" /tmp/debroot/DEBIAN/control
-          diff -u <(grep '^Depends:' /tmp/base/control) <(grep '^Depends:' /tmp/debroot/DEBIAN/control)
-          diff -u <(grep '^Recommends:' /tmp/base/control) <(grep '^Recommends:' /tmp/debroot/DEBIAN/control)
           (
             cd /tmp/debroot
             find . -type f ! -path './DEBIAN/*' -printf '%P\0' | sort -z \
@@ -119,10 +109,12 @@ jobs:
         run: |
           set -euo pipefail
           ver=$(cat /tmp/gromox-local.ver)
-          rm -rf /tmp/official /tmp/custom
-          mkdir -p /tmp/official /tmp/custom
+          rm -rf /tmp/official /tmp/custom /tmp/base /tmp/custom-ctl
+          mkdir -p /tmp/official /tmp/custom /tmp/base /tmp/custom-ctl
+          dpkg-deb -e /tmp/gromox-base.deb /tmp/base
           dpkg-deb -x /tmp/gromox-base.deb /tmp/official
           dpkg-deb -x "dist/gromox_${ver}_amd64.deb" /tmp/custom
+          dpkg-deb -e "dist/gromox_${ver}_amd64.deb" /tmp/custom-ctl
           python3 - <<'PY' | tee dist/package-compare.txt
           import os, stat, hashlib
           official = "/tmp/official"
@@ -133,8 +125,7 @@ jobs:
                   for name in filenames + dirnames:
                       path = os.path.join(dirpath, name)
                       rel = os.path.relpath(path, root).replace("\\", "/")
-                      st = os.lstat(path)
-                      out[rel] = st
+                      out[rel] = os.lstat(path)
               return out
           o = walk(official)
           c = walk(custom)
@@ -150,14 +141,16 @@ jobs:
               print("EXTRA", rel)
           mode_mismatch = []
           content_mismatch = []
-          expected_content = {"usr/share/gromox/timezone.pak"}
           for rel in sorted(set(o) & set(c)):
               if stat.S_IFMT(o[rel].st_mode) != stat.S_IFMT(c[rel].st_mode):
                   mode_mismatch.append(rel + " type")
                   continue
               if stat.S_IMODE(o[rel].st_mode) != stat.S_IMODE(c[rel].st_mode):
                   mode_mismatch.append("%s %04o != %04o" % (rel, stat.S_IMODE(o[rel].st_mode), stat.S_IMODE(c[rel].st_mode)))
-              if stat.S_ISREG(o[rel].st_mode):
+              if stat.S_ISLNK(o[rel].st_mode):
+                  if os.readlink(os.path.join(official, rel)) != os.readlink(os.path.join(custom, rel)):
+                      content_mismatch.append(rel)
+              elif stat.S_ISREG(o[rel].st_mode):
                   def digest(root):
                       h = hashlib.sha256()
                       with open(os.path.join(root, rel), "rb") as f:
@@ -171,26 +164,19 @@ jobs:
               print("MODE", item)
           print("content mismatches", len(content_mismatch))
           for rel in content_mismatch:
-              kind = "EXPECTED" if rel in expected_content or rel.endswith(".so") or ".so." in rel or rel.startswith("usr/libexec/") or rel.startswith("usr/sbin/") or rel.startswith("usr/lib/php/") else "OTHER"
-              print(kind, rel)
-          if missing:
-              raise SystemExit("custom package is missing official runtime paths")
-          unexpected = [rel for rel in content_mismatch if not (
-              rel == "usr/share/gromox/timezone.pak"
-              or rel.endswith(".so") or ".so." in rel
-              or rel.startswith("usr/libexec/")
-              or rel.startswith("usr/sbin/")
-              or rel.startswith("usr/lib/php/")
-              or rel.startswith("usr/share/man/")
-          )]
-          if unexpected:
-              raise SystemExit("unexpected content differences: " + ", ".join(unexpected))
+              print("CONTENT", rel)
+          if missing or extra or mode_mismatch:
+              raise SystemExit("custom package layout or permissions differ from the official package")
+          if content_mismatch != ["usr/share/gromox/timezone.pak"]:
+              raise SystemExit("unexpected content differences: " + ", ".join(content_mismatch))
+          print("only timezone.pak differs from the official runtime payload")
           PY
-          dpkg-deb -e "dist/gromox_${ver}_amd64.deb" /tmp/custom-ctl
           for script in config postinst postrm conffiles triggers shlibs; do
             cmp "/tmp/base/${script}" "/tmp/custom-ctl/${script}"
           done
-          echo "maintainer scripts match official package" | tee -a dist/package-compare.txt
+          diff -u <(grep -E '^(Depends|Recommends|Provides|Section|Priority|Maintainer):' /tmp/base/control) \
+                  <(grep -E '^(Depends|Recommends|Provides|Section|Priority|Maintainer):' /tmp/custom-ctl/control)
+          echo "maintainer scripts, dependencies, and conffiles match the official package" | tee -a dist/package-compare.txt
       - name: Verify packaged timezone.pak contents
         run: |
           set -euo pipefail
@@ -260,15 +246,30 @@ jobs:
           marker="draco-config-preserve-$(date +%s)"
           printf '\n; %s\n' "$marker" >> /etc/php/8.4/fpm/pool.d/gromox.conf
           mkdir -p /etc/gromox
-          printf 'marker=%s\n' "$marker" > /etc/gromox/http.cfg
-          chmod 0640 /etc/gromox/http.cfg
+          cat >/etc/gromox/mysql_adaptor.cfg <<EOF
+          # ${marker}
+          mysql_host=localhost
+          mysql_username=root
+          mysql_password=
+          mysql_dbname=email
+          EOF
+          cat >/etc/gromox/gromox.cfg <<EOF
+          # ${marker}
+          http_listen=127.0.0.1:8080
+          http_listen_tls=
+          EOF
+          printf 'http_support_tls=false\n# %s\n' "$marker" >/etc/gromox/http.cfg
+          chown grommunio:gromoxcf /etc/gromox/mysql_adaptor.cfg /etc/gromox/gromox.cfg /etc/gromox/http.cfg
+          chmod 0640 /etc/gromox/mysql_adaptor.cfg /etc/gromox/gromox.cfg /etc/gromox/http.cfg
           apt-get install -y --no-install-recommends "./dist/gromox_${ver}_amd64.deb"
           test "$(dpkg-query -W -f '${Version}' gromox)" = "$ver"
           grep -F "$marker" /etc/php/8.4/fpm/pool.d/gromox.conf
+          grep -F "$marker" /etc/gromox/mysql_adaptor.cfg
+          grep -F "$marker" /etc/gromox/gromox.cfg
           grep -F "$marker" /etc/gromox/http.cfg
           upgraded_pak=$(sha256sum /usr/share/gromox/timezone.pak | cut -d' ' -f1)
           test "$upgraded_pak" != "$official_pak"
-          make -j"$(nproc)" tools/tzdump
+          test "$upgraded_pak" = "$(sha256sum data/timezone.pak | cut -d' ' -f1)"
           ./tools/tzdump -z America/Edmonton America/Vancouver America/Winnipeg \
             America/Inuvik America/Cambridge_Bay America/Los_Angeles \
             America/Denver America/Chicago | tee /tmp/tzdump-installed.log
@@ -278,7 +279,8 @@ jobs:
           test "$(grep -c 'name = Mountain Standard Time' /tmp/tzdump-installed.log)" -ge 3
           grep -F "name = Pacific Standard Time" /tmp/tzdump-installed.log
           grep -F "name = Central Standard Time" /tmp/tzdump-installed.log
-          php -d extension=mapi.so -r '
+          php -m | grep -i mapi
+          php -r '
             function tz_key($blob) {
               $cch = unpack("v", substr($blob, 6, 2))[1];
               return iconv("UTF-16LE", "UTF-8", substr($blob, 8, $cch * 2));
@@ -368,13 +370,16 @@ jobs:
               if got != wanted:
                   raise SystemExit("%s offsets %s expected %s" % (fn, got, wanted))
           PY
-          service mariadb start || mysqld_safe --datadir=/var/lib/mysql --user=mysql &
-          for i in $(seq 1 30); do mysqladmin ping --silent && break; sleep 1; done
+          mkdir -p /run/mysqld /run/gromox /var/lib/gromox /var/log/gromox
+          chown mysql:mysql /run/mysqld || true
+          if ! mysqladmin ping --silent >/dev/null 2>&1; then
+            service mariadb start || mariadbd --user=mysql --datadir=/var/lib/mysql --socket=/run/mysqld/mysqld.sock >/tmp/mariadb.log 2>&1 &
+          fi
+          for i in $(seq 1 40); do mysqladmin ping --silent && break; sleep 1; done
           mysqladmin ping
           mysql -e "CREATE DATABASE IF NOT EXISTS email"
           gromox-dbop -C
           systemd-tmpfiles --create tmpfiles-gromox.conf || true
-          mkdir -p /run/gromox /var/lib/gromox /var/log/gromox
           chown gromox:gromox /run/gromox /var/lib/gromox /var/log/gromox || true
           if [[ -d /run/systemd/system ]]; then
             systemctl start gromox-http.service gromox-zcore.service
@@ -386,16 +391,20 @@ jobs:
             echo $! >/tmp/gromox-http.pid
             /usr/libexec/gromox/zcore >/tmp/gromox-zcore.log 2>&1 &
             echo $! >/tmp/gromox-zcore.pid
-            sleep 3
+            sleep 5
             kill -0 "$(cat /tmp/gromox-http.pid)"
             kill -0 "$(cat /tmp/gromox-zcore.pid)"
+            test -S /run/gromox/zcore.sock
             echo "http and zcore processes are running" | tee -a /tmp/gromox-service.log
             cat /tmp/gromox-http.log /tmp/gromox-zcore.log | tee -a /tmp/gromox-service.log
+            kill "$(cat /tmp/gromox-http.pid)" "$(cat /tmp/gromox-zcore.pid)" || true
           fi
           apt-get install -y --no-install-recommends --allow-downgrades /tmp/gromox-base.deb
           test "$(dpkg-query -W -f '${Version}' gromox)" = "$base_ver"
           test "$(sha256sum /usr/share/gromox/timezone.pak | cut -d' ' -f1)" = "$official_pak"
           grep -F "$marker" /etc/php/8.4/fpm/pool.d/gromox.conf
+          grep -F "$marker" /etc/gromox/mysql_adaptor.cfg
+          grep -F "$marker" /etc/gromox/gromox.cfg
           grep -F "$marker" /etc/gromox/http.cfg
           {
             echo "official ${base_ver}"
@@ -412,10 +421,13 @@ jobs:
             echo "candidate 55c62659b3eb8c21a2329fb34b4e3fb85241770a"
             echo "baseline fcb0cd4c43c684392471d7ae78d76d9ed82691d1"
             echo "package gromox_${ver}_amd64.deb"
+            echo "package sha256 $(cut -d' ' -f1 dist/SHA256SUMS)"
             echo
             cat dist/package-compare.txt
             echo
             cat dist/timezone-pak.txt
+            echo
+            cat dist/tzdump-installed.log
             echo
             cat dist/php-mapi-lookup.log
             echo
@@ -424,11 +436,12 @@ jobs:
             cat dist/gromox-service.log
             echo
             cat dist/gromox-upgrade-rollback.log
+            echo
+            echo "systemd service start is reported above; this container may start daemons directly"
           } > dist/validation-report.txt
           (
             cd dist
-            sha256sum gromox_${ver}_amd64.deb SHA256SUMS >/dev/null
-            sha256sum * > SHA256SUMS
+            sha256sum gromox_${ver}_amd64.deb validation-report.txt > SHA256SUMS
           )
       - name: Publish the package and results
         if: always()
