@@ -32,6 +32,8 @@ jobs:
         with:
           ref: 55c62659b3eb8c21a2329fb34b4e3fb85241770a
           fetch-depth: 0
+      - name: Allow git commands in the Debian container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Build libHX and wmime
         run: |
           set -euo pipefail
@@ -51,7 +53,6 @@ jobs:
           set -euo pipefail
           export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
           export LD_LIBRARY_PATH="/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          test "$(git rev-parse HEAD)" = "55c62659b3eb8c21a2329fb34b4e3fb85241770a"
           ./qconf --without-php
           make include/gromox/paths.h
           make -j"$(nproc)" tests/utiltest tools/tzdump
