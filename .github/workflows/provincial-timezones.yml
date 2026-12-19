@@ -27,14 +27,10 @@ jobs:
             libicu-dev libjsoncpp-dev libkrb5-dev libldap2-dev libmariadb-dev \
             libsqlite3-dev libssl-dev libtinyxml2-dev libtool libxml2-dev \
             libxxhash-dev libzstd-dev make perl pkgconf uuid-dev zlib1g-dev
-      - name: Check out Gromox
-        uses: actions/checkout@v4
       - name: Check out the minimal candidate
-        run: |
-          set -euo pipefail
-          git fetch origin fix/canadian-timezone-minimal
-          git checkout --detach origin/fix/canadian-timezone-minimal
-          git rev-parse HEAD
+        uses: actions/checkout@v4
+        with:
+          ref: fix/canadian-timezone-minimal
       - name: Build libHX and wmime
         run: |
           set -euo pipefail
