@@ -1,0 +1,137 @@
+# Debian 13 amd64 package of the provincial timezone review.
+# Review branch only. This does not publish to a repository and does not deploy.
+name: Provincial timezone package
+
+on:
+  push:
+    branches: [review/canadian-timezone-tests]
+  workflow_dispatch:
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:13
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Add the grommunio Debian 13 repository
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl gnupg
+          install -d /usr/share/keyrings
+          curl -fsSL https://download.grommunio.com/RPM-GPG-KEY-grommunio \
+            | gpg --dearmor -o /usr/share/keyrings/download.grommunio.com.gpg
+          printf '%s\n' \
+            'Types: deb' \
+            'URIs: https://download.grommunio.com/community/Debian_13' \
+            'Suites: Debian_13' \
+            'Components: main' \
+            'Signed-By: /usr/share/keyrings/download.grommunio.com.gpg' \
+            >/etc/apt/sources.list.d/grommunio.sources
+          apt-get update
+      - name: Install package-managed build dependencies
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get install -y --no-install-recommends \
+            autoconf automake binutils cmake g++ gcc gettext git \
+            init-system-helpers libcurl4-openssl-dev libesedb-dev libfmt-dev \
+            libgnutls28-dev libgsasl-dev libhx-dev libicu-dev libjsoncpp-dev \
+            libkrb5-dev libldap2-dev libmariadb-dev libolecf-dev libpam0g-dev \
+            libpff-dev libsqlite3-dev libssl-dev libtinyxml2-dev libtool \
+            libxml2-dev libxxhash-dev libzstd-dev make perl php-dev pkgconf \
+            systemd uuid-dev wmime-dev xz-utils zlib1g-dev
+      - name: Check out Gromox
+        uses: actions/checkout@v4
+      - name: Build and stage
+        run: |
+          set -euo pipefail
+          ./qconf --prefix=/usr
+          make -j"$(nproc)" 2>&1 | tee /tmp/gromox-build.log
+          make install DESTDIR="$PWD/stage" 2>&1 | tee /tmp/gromox-install.log
+          test -f stage/usr/share/gromox/timezone.pak
+          find stage -name mapi.so -print | grep -q .
+          ./tests/utiltest 2>&1 | tee /tmp/gromox-test-build.log
+          mkdir -p dist
+          cp /tmp/gromox-build.log /tmp/gromox-install.log /tmp/gromox-test-build.log dist/
+      - name: Assemble the Debian package
+        run: |
+          set -euo pipefail
+          base_ver=3.15.19.mfcb0cd4c-1+4.1
+          ver="${base_ver}~tzreview1"
+          curl -fsSL -o /tmp/gromox-base.deb \
+            "https://download.grommunio.com/community/Debian_13/pool/main/g/gromox/gromox_3.15.19.mfcb0cd4c-1%2B4.1_amd64.deb"
+          rm -rf /tmp/base
+          mkdir -p /tmp/base/data
+          tar -xOf /tmp/gromox-base.deb control.tar.xz | tar -xJ -C /tmp/base
+          tar -xOf /tmp/gromox-base.deb data.tar.xz | tar -xJ -C /tmp/base/data
+          mkdir -p stage/etc
+          cp -a /tmp/base/data/etc/. stage/etc/
+          dpkg --compare-versions "$ver" lt "$base_ver"
+          size=$(du -sk stage | cut -f1)
+          rm -rf /tmp/debroot
+          mkdir -p /tmp/debroot/DEBIAN
+          cp -a stage/. /tmp/debroot/
+          for script in config postinst postrm conffiles triggers shlibs; do
+            cp -a "/tmp/base/${script}" "/tmp/debroot/DEBIAN/${script}"
+            cmp "/tmp/base/${script}" "/tmp/debroot/DEBIAN/${script}"
+          done
+          sed -e "s/^Version: .*/Version: ${ver}/" \
+              -e "s/^Installed-Size: .*/Installed-Size: ${size}/" \
+              /tmp/base/control > /tmp/debroot/DEBIAN/control
+          grep -F "Version: ${ver}" /tmp/debroot/DEBIAN/control
+          diff -u <(grep '^Depends:' /tmp/base/control) <(grep '^Depends:' /tmp/debroot/DEBIAN/control)
+          diff -u <(grep '^Recommends:' /tmp/base/control) <(grep '^Recommends:' /tmp/debroot/DEBIAN/control)
+          (
+            cd /tmp/debroot
+            find . -type f ! -path './DEBIAN/*' -printf '%P\0' | sort -z \
+              | xargs -0 md5sum > DEBIAN/md5sums
+          )
+          mkdir -p dist
+          dpkg-deb --root-owner-group -Zxz --build /tmp/debroot \
+            "dist/gromox_${ver}_amd64.deb"
+          (
+            cd dist
+            sha256sum "gromox_${ver}_amd64.deb" > SHA256SUMS
+          )
+          {
+            echo "baseline ${base_ver}"
+            echo "package ${ver}"
+            echo
+            dpkg-deb -I "dist/gromox_${ver}_amd64.deb"
+            echo
+            dpkg-deb -c "dist/gromox_${ver}_amd64.deb" | grep -E 'timezone.pak|windowsZones|mapi.so|gromox.conf|mapi.ini|DEBIAN' || true
+            echo
+            echo "maintainer scripts match ${base_ver}"
+          } | tee dist/package-info.txt
+      - name: Install the package and repeat the timezone tests
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          ver=3.15.19.mfcb0cd4c-1+4.1~tzreview1
+          apt-get install -y --no-install-recommends "./dist/gromox_${ver}_amd64.deb"
+          test "$(dpkg-query -W -f '${Version}' gromox)" = "$ver"
+          test -f /usr/share/gromox/timezone.pak
+          (
+            cd /tmp
+            "$GITHUB_WORKSPACE/tests/utiltest"
+          ) 2>&1 | tee /tmp/gromox-test-installed.log
+          cp /tmp/gromox-build.log /tmp/gromox-install.log \
+             /tmp/gromox-test-build.log /tmp/gromox-test-installed.log dist/
+          (
+            cd dist
+            sha256sum gromox-build.log gromox-install.log \
+              gromox-test-build.log gromox-test-installed.log package-info.txt \
+              >> SHA256SUMS
+          )
+      - name: Publish the package and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gromox-debian-13-amd64
+          path: dist/
+          if-no-files-found: error
